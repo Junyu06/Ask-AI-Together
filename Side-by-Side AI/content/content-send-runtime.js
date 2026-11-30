@@ -12,6 +12,7 @@ function notifyExtension(message) {
 
 function postSendProgress(requestId, siteId, phase, extra = {}) {
   if (!requestId || !siteId) return;
+  if (typeof oaDebug === "function") oaDebug({ stage: "phase", site: siteId, phase, ...extra });
   notifyExtension({
     type: "OA_SEND_PROGRESS",
     payload: {
@@ -183,6 +184,16 @@ async function sendPrompt(packet) {
 
   // 基线快照必须取在注入之后：这样“输入框被清空”才能作为提交成功信号。
   const beforeSnapshot = captureSendSnapshot(site, inputEl);
+  if (typeof oaDebug === "function") {
+    oaDebug({
+      stage: "after-inject",
+      site: providerId,
+      probe: typeof probeSendControls === "function" ? probeSendControls(site) : null,
+      inject: globalThis.__oaLastInject || null,
+      inputLen: normalizeEditableText(readInputValue(inputEl)).length,
+      msgLen: message.length
+    });
+  }
 
   const submit = await submitSend(site, inputEl, { buttonTimeout: 3000 });
   if (!submit.submitted) {

@@ -5,6 +5,52 @@ function compactText(text) {
   return String(text || "").replace(/\s+/g, "").trim();
 }
 
+/**
+ * 发送链路的现场取证：写进 chrome.storage.local 的环状数组，
+ * 出问题时不依赖 DevTools 也能复盘每一步。
+ */
+function oaDebug(entry) {
+  try {
+    if (typeof chrome === "undefined" || !chrome.storage?.local) return;
+    chrome.storage.local.get("oa_send_debug", (cur) => {
+      const list = Array.isArray(cur && cur.oa_send_debug) ? cur.oa_send_debug : [];
+      list.push({ t: Date.now(), href: String(location.href).slice(0, 80), ...entry });
+      while (list.length > 60) list.shift();
+      chrome.storage.local.set({ oa_send_debug: list });
+    });
+  } catch (_error) {
+    /* ignore */
+  }
+}
+
+/** 先派发一套指针事件再 focus：部分框架只认“用户点进来”的焦点。 */
+function tapFocus(el) {
+  try {
+    const rect = el.getBoundingClientRect();
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      clientX: rect.left + Math.min(rect.width / 2, 20),
+      clientY: rect.top + Math.min(rect.height / 2, 10)
+    };
+    ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach((type) => {
+      try {
+        const Evt = type.startsWith("pointer") && typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+        el.dispatchEvent(new Evt(type, init));
+      } catch (_error) {
+        /* ignore */
+      }
+    });
+  } catch (_error) {
+    /* ignore */
+  }
+  try {
+    el.focus();
+  } catch (_error) {
+    /* ignore */
+  }
+}
+
 function setNativeInputValue(el, text) {
   const tag = String(el.tagName || "").toUpperCase();
   const proto = tag === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
@@ -162,40 +208,78 @@ function dispatchFallbackInputEvents(el) {
 }
 
 /**
+ * 带 inputType / data 的 InputEvent：ProseMirror 与 React 的受控输入
+ * 都靠它把“外部写入”认成一次真实的文本输入。
+ */
+function dispatchTextInputEvents(el, text) {
+  let ok = false;
+  try {
+    el.dispatchEvent(
+      new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: text })
+    );
+    ok = true;
+  } catch (_error) {
+    /* ignore */
+  }
+  try {
+    el.dispatchEvent(
+      new InputEvent("input", { bubbles: true, inputType: "insertText", data: text, composed: true })
+    );
+    ok = true;
+  } catch (_error) {
+    try {
+      dispatchFallbackInputEvents(el);
+    } catch (_error2) {
+      /* ignore */
+    }
+  }
+  return ok;
+}
+
+/**
  * 写入编辑器：按 粘贴 → execCommand → DOM 覆盖 的顺序尝试，
  * 每一步都要回读校验，校验不过才降级，避免一上来就破坏编辑器状态。
+ * 每次尝试的结果都写进 oa_send_debug，便于事后定位。
  */
 async function setContentEditableValue(el, text, _siteId = "") {
-  focusEditable(el);
+  tapFocus(el);
+  const want = compactText(text);
+  const trace = [];
 
   const attempts = [
-    () => {
+    ["paste", () => {
       selectAllContents(el);
       return pasteTextIntoEditable(el, text);
-    },
-    () => execCommandInsertText(el, text),
-    () => {
+    }],
+    ["execCommand", () => execCommandInsertText(el, text)],
+    ["dom+InputEvent", () => {
       replaceEditableContents(el, text);
-      dispatchFallbackInputEvents(el);
-      return true;
-    }
+      return dispatchTextInputEvents(el, text);
+    }]
   ];
 
-  for (const attempt of attempts) {
-    let accepted = false;
+  for (const [name, attempt] of attempts) {
+    let dispatched = false;
     try {
-      accepted = attempt() !== false;
+      dispatched = attempt() !== false;
     } catch (_error) {
-      accepted = false;
+      dispatched = false;
     }
-    if (!accepted) continue;
-
     // 编辑器（ProseMirror）异步处理输入，留一点时间再回读。
-    await sleep(60);
-    if (editableMatches(el, text)) return true;
+    await sleep(dispatched ? 80 : 0);
+    const actual = compactText(readInputValue(el));
+    const matched = dispatched && Boolean(want) && actual === want;
+    trace.push({ a: name, sent: dispatched, got: actual.length, want: want.length, ok: matched });
+    if (matched) {
+      globalThis.__oaLastInject = { attempt: name, trace };
+      oaDebug({ stage: "inject", done: name, trace });
+      return true;
+    }
   }
 
-  return editableMatches(el, text);
+  globalThis.__oaLastInject = { attempt: "none", trace };
+  oaDebug({ stage: "inject", done: "none", trace });
+  return Boolean(want) && compactText(readInputValue(el)) === want;
 }
 
 async function setInputValue(el, text, siteId = "") {
@@ -233,12 +317,30 @@ function dispatchEnterKey(el) {
   });
 }
 
+/** 探查发送控件现状，用于定位“文本进去了但按钮一直灰”这类状态不同步。 */
+function probeSendControls(site) {
+  try {
+    const all = queryDeepAll(site.sendSelectors || []);
+    const visible = all.filter(isVisible);
+    const enabled = visible.filter(isEnabled);
+    return {
+      total: all.length,
+      visible: visible.length,
+      enabled: enabled.length,
+      labels: visible.slice(0, 4).map((el) => `${el.tagName.toLowerCase()}:${el.disabled ? "off" : "on"}`)
+    };
+  } catch (_error) {
+    return { error: String(_error && _error.message) };
+  }
+}
+
 /**
- * 提交：等发送按钮真正可用再点，等不到才退化为合成 Enter。
+ * 提交：等发送按钮真正可用再点；等不到再试 requestSubmit / 合成 Enter。
  * 返回结构里带 via，上层据此上报真实结果，不再一律上报成功。
  */
 async function submitSend(site, inputEl, options = {}) {
   const buttonTimeout = Number(options.buttonTimeout) > 0 ? Number(options.buttonTimeout) : 2500;
+  const before = probeSendControls(site);
   const button = await waitFor(
     () => queryDeepFirstVisibleEnabled(site.sendSelectors || []),
     { timeout: buttonTimeout, interval: 80 }
@@ -246,15 +348,29 @@ async function submitSend(site, inputEl, options = {}) {
 
   if (button) {
     button.click();
+    oaDebug({ stage: "submit", via: "button", probe: before });
     return { submitted: true, via: "button" };
   }
 
+  const form = inputEl && inputEl.closest ? inputEl.closest("form") : null;
+  if (form && typeof form.requestSubmit === "function") {
+    try {
+      form.requestSubmit();
+      oaDebug({ stage: "submit", via: "requestSubmit", probe: before });
+      return { submitted: true, via: "requestSubmit" };
+    } catch (_error) {
+      /* ignore */
+    }
+  }
+
   if (!inputEl) {
+    oaDebug({ stage: "submit", via: "none", probe: before, reason: "send-control-not-found" });
     return { submitted: false, via: "none", reason: "send-control-not-found" };
   }
 
-  focusEditable(inputEl);
+  tapFocus(inputEl);
   dispatchEnterKey(inputEl);
+  oaDebug({ stage: "submit", via: "enter", probe: before, after: probeSendControls(site) });
   return { submitted: true, via: "enter" };
 }
 
