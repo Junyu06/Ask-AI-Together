@@ -16,7 +16,7 @@
       matchHosts: ["chatgpt.com", "chat.openai.com"],
       homeUrl: "https://chatgpt.com/",
       newChatUrl: "https://chatgpt.com/",
-      inputSelectors: ["#prompt-textarea", "textarea"],
+      inputSelectors: ["#prompt-textarea", 'div.ProseMirror[contenteditable="true"]', 'div[contenteditable="true"]', "textarea"],
       sendSelectors: [
         'button[data-testid="send-button"]',
         'button[aria-label*="Send prompt" i]',

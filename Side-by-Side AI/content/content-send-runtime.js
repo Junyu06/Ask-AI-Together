@@ -146,10 +146,23 @@ async function sendPrompt(packet) {
 
   let inputEl = findFirst(site.inputSelectors);
   if (!inputEl) {
-    // iframe 里站点常常还没 hydration 完，等一会儿再判失败。
-    inputEl = await waitFor(() => findFirst(site.inputSelectors), { timeout: 3000, interval: 150 });
+    // iframe 里站点常常还没 hydration 完（ChatGPT 冷启动尤其慢），
+    // 广播往往在页面刚加载时就发出，这里必须给足等待时间。
+    inputEl = await waitFor(() => findFirst(site.inputSelectors), { timeout: 9000, interval: 200 });
   }
   if (!inputEl) {
+    if (typeof oaDebug === "function") {
+      oaDebug({
+        stage: "input-missing",
+        site: providerId,
+        readyState: document.readyState,
+        title: String(document.title || "").slice(0, 60),
+        bodyLen: String(document.body?.innerText || "").length,
+        editables: document.querySelectorAll('[contenteditable="true"]').length,
+        textareas: document.querySelectorAll("textarea").length,
+        selectors: (site.inputSelectors || []).join(" | ")
+      });
+    }
     postSendProgress(requestId, providerId, "failed", { reason: "input-not-found" });
     return makeContentRuntimeOutcome("input-injection-failed", {
       action: "sendPrompt",
