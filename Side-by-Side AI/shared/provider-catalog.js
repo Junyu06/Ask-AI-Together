@@ -16,8 +16,15 @@
       matchHosts: ["chatgpt.com", "chat.openai.com"],
       homeUrl: "https://chatgpt.com/",
       newChatUrl: "https://chatgpt.com/",
-      inputSelectors: ["#prompt-textarea", "textarea"],
-      sendSelectors: ['button[data-testid="send-button"]', 'button[type="submit"]'],
+      inputSelectors: ["#prompt-textarea", 'div.ProseMirror[contenteditable="true"]', 'div[contenteditable="true"]', "textarea"],
+      sendSelectors: [
+        'button[data-testid="send-button"]',
+        'button[aria-label*="Send prompt" i]',
+        'button[aria-label*="发送" i]',
+        '[data-testid="composer-submit-button"]',
+        'button[type="submit"]'
+      ],
+      busySelectors: ['button[data-testid="stop-button"]', '[data-testid="stop-button"]'],
       newChatSelectors: ['[data-testid="create-new-chat-button"]', "a.no-draggable", 'a[href="/"]'],
       responseSelectors: [
         '[data-message-author-role="assistant"]',
@@ -154,6 +161,7 @@
       newChatUrl: provider.newChatUrl || provider.homeUrl,
       inputSelectors: cloneArray(provider.inputSelectors),
       sendSelectors: cloneArray(provider.sendSelectors),
+      busySelectors: cloneArray(provider.busySelectors),
       newChatSelectors: cloneArray(provider.newChatSelectors),
       responseSelectors: cloneArray(provider.responseSelectors),
       capabilities: {
