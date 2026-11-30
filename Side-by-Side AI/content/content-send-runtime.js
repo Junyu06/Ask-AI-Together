@@ -41,12 +41,23 @@ function effectiveContentSiteId(site, packet = {}) {
   return detectedSiteId || configuredSiteId || "generic";
 }
 
+function siteBusySignal(site) {
+  const selectors = Array.isArray(site?.busySelectors) ? site.busySelectors : [];
+  if (!selectors.length) return false;
+  try {
+    return Boolean(queryDeepAll(selectors).find(isVisible));
+  } catch (_error) {
+    return false;
+  }
+}
+
 function captureSendSnapshot(site, inputEl) {
   const replyNodes = collectReplyNodes(site, inputEl);
   return {
     replyCount: replyNodes.length,
     latestReply: normalizeEditableText(extractLatestResponseText()),
-    inputValue: readInputValue(inputEl)
+    inputValue: readInputValue(inputEl),
+    busy: siteBusySignal(site)
   };
 }
 
@@ -56,8 +67,11 @@ function hasPageAcknowledgedSend(before, after, message) {
   const afterInput = normalizeEditableText(after?.inputValue || "").trim();
 
   if (after.replyCount > before.replyCount) return true;
+  // 站点进入“生成中”状态（如 ChatGPT 的 stop-button）也算提交成功。
+  if (after.busy && !before.busy) return true;
   if (after.latestReply && after.latestReply !== before.latestReply) return true;
-  if (expected && beforeInput === expected && afterInput !== expected) return true;
+  // 基线快照现在取在注入之后，所以输入框被清空就是最直接的提交信号。
+  if (expected && afterInput !== expected) return true;
   if (!expected && afterInput !== beforeInput) return true;
   return false;
 }
@@ -85,7 +99,14 @@ function waitForSendAcknowledgement(site, inputEl, message, baseline, timeoutMs 
     };
 
     timeoutId = window.setTimeout(() => finish(false), timeoutMs);
-    observer = new MutationObserver(() => inspect());
+    // 流式输出时 MutationObserver 会高频触发，节流避免每个字符都跑一次全树扫描。
+    let lastInspectAt = 0;
+    observer = new MutationObserver(() => {
+      const now = Date.now();
+      if (now - lastInspectAt < 150) return;
+      lastInspectAt = now;
+      inspect();
+    });
     observer.observe(document.documentElement, {
       childList: true,
       subtree: true,
@@ -122,7 +143,11 @@ async function sendPrompt(packet) {
     });
   }
 
-  const inputEl = findFirst(site.inputSelectors);
+  let inputEl = findFirst(site.inputSelectors);
+  if (!inputEl) {
+    // iframe 里站点常常还没 hydration 完，等一会儿再判失败。
+    inputEl = await waitFor(() => findFirst(site.inputSelectors), { timeout: 3000, interval: 150 });
+  }
   if (!inputEl) {
     postSendProgress(requestId, providerId, "failed", { reason: "input-not-found" });
     return makeContentRuntimeOutcome("input-injection-failed", {
@@ -134,45 +159,55 @@ async function sendPrompt(packet) {
   }
 
   postSendProgress(requestId, providerId, "injecting");
-  const beforeSnapshot = captureSendSnapshot(site, inputEl);
 
   const hasText = message.length > 0;
-  if (hasText && !setInputValue(inputEl, message, site.id)) {
-    postSendProgress(requestId, providerId, "failed", { reason: "set-input-failed" });
-    return makeContentRuntimeOutcome("input-injection-failed", {
-      action: "sendPrompt",
-      requestId,
-      providerId,
-      reason: "set-input-failed"
-    });
+  if (hasText) {
+    let injected = await setInputValue(inputEl, message, site.id);
+    if (!injected) {
+      // 编辑器可能吞掉了第一次输入（ProseMirror 回滚 / React 未就绪），再试一次。
+      await sleep(250);
+      injected = await setInputValue(inputEl, message, site.id);
+    }
+    if (!injected) {
+      postSendProgress(requestId, providerId, "failed", { reason: "editor-rejected-text" });
+      return makeContentRuntimeOutcome("input-injection-failed", {
+        action: "sendPrompt",
+        requestId,
+        providerId,
+        reason: "editor-rejected-text"
+      });
+    }
+  } else {
+    inputEl.focus();
   }
-  if (!hasText) inputEl.focus();
 
-  await sleep(80);
-  const submitted = await clickSendWithRetry(site, inputEl, {
-    attempts: 4,
-    delay: 100
-  });
-  if (!submitted) {
-    postSendProgress(requestId, providerId, "failed", { reason: "submit-failed" });
+  // 基线快照必须取在注入之后：这样“输入框被清空”才能作为提交成功信号。
+  const beforeSnapshot = captureSendSnapshot(site, inputEl);
+
+  const submit = await submitSend(site, inputEl, { buttonTimeout: 3000 });
+  if (!submit.submitted) {
+    postSendProgress(requestId, providerId, "failed", { reason: submit.reason || "submit-failed" });
     return makeContentRuntimeOutcome("send-failed", {
       action: "sendPrompt",
       requestId,
       providerId,
-      reason: "submit-failed"
+      reason: submit.reason || "submit-failed"
     });
   }
 
   if (typeof rememberSubmittedPromptText === "function") {
     rememberSubmittedPromptText(message);
   }
-  postSendProgress(requestId, providerId, "submitted");
-  const acknowledged = await waitForSendAcknowledgement(site, inputEl, message, beforeSnapshot);
-  postSendProgress(requestId, providerId, acknowledged ? "acknowledged" : "submitted-unacknowledged");
+  postSendProgress(requestId, providerId, "submitted", { via: submit.via });
+  const acknowledged = await waitForSendAcknowledgement(site, inputEl, message, beforeSnapshot, 5000);
+  postSendProgress(requestId, providerId, acknowledged ? "acknowledged" : "submitted-unacknowledged", {
+    via: submit.via
+  });
   return makeContentRuntimeOutcome(acknowledged ? "response-found" : "send-submitted", {
     action: "sendPrompt",
     requestId,
     providerId,
+    via: submit.via,
     reason: acknowledged ? undefined : "acknowledgement-pending"
   });
 }

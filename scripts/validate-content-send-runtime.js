@@ -308,6 +308,10 @@ context.setInputValue = (node, value) => {
   return true;
 };
 context.sleep = () => Promise.resolve();
+context.waitFor = (predicate) => Promise.resolve(predicate());
+context.queryDeepAll = () => [];
+context.isVisible = () => false;
+context.submitSend = async () => ({ submitted: true, via: "button" });
 context.clickSendWithRetry = async () => true;
 
 vm.runInContext(fs.readFileSync(contractPath, "utf8"), context, { filename: contractPath });

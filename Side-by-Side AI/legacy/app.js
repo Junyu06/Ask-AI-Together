@@ -1448,6 +1448,15 @@ function postRuntimeMessageToFrame(frame, type, message, payload = {}) {
   const targetOrigin = targetOriginForFrame(frame);
   if (!targetOrigin || !frame?.contentWindow) return false;
   const siteId = String(frame.dataset.siteId || "");
+  if (type === "CHAT_MESSAGE") {
+    // 主输入框此刻有焦点，iframe 内部没有焦点时部分编辑器会忽略注入，
+    // 发送前把焦点交给目标 pane；发送完成后主输入框会自行回焦。
+    try {
+      frame.contentWindow.focus();
+    } catch (_error) {
+      // ignore
+    }
+  }
   frame.contentWindow.postMessage(
     {
       type,
